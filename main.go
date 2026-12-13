@@ -37,6 +37,12 @@ type Comment struct {
 	Body string `json:"body"`
 }
 
+type Decision struct {
+	Action  string `json:"action"`
+	Reason  string `json:"reason"`
+	Content string `json:"content"`
+}
+
 func main() {
 	token := os.Getenv("GITHUB_TOKEN")
 
@@ -74,16 +80,29 @@ func main() {
 		// Qwen に問い合わせ
 		fmt.Println("Calling Qwen...")
 
-		result := askQwen(context)
+		decision := askQwen(context)
 
-		// 結果を表示
-		fmt.Printf(
-			"\n========== Issue #%d ==========\n%s\n",
-			issue.Number,
-			result,
-		)
+		fmt.Println("Reason:", decision.Reason)
 
-		fmt.Println("================================")
+		if decision.Action == "skip" {
+			fmt.Println("No action required.")
+			continue
+		}
+
+		if decision.Action == "comment" {
+			// 結果を表示
+			fmt.Printf(
+				"\n========== Issue #%d ==========\n%s\n",
+				issue.Number,
+				decision.Content,
+			)
+
+			postComment(token, issue.Number, decision.Content)
+
+			fmt.Println("Comment posted to GitHub.")
+			fmt.Println("================================")
+		}
+
 		fmt.Println()
 	}
 
@@ -149,7 +168,7 @@ func getComments(token string, number int) []Comment {
 }
 
 // Qwen に問い合わせ
-func askQwen(input string) string {
+func askQwen(input string) Decision {
 	payload := map[string]any{
 		"model": llmModel,
 		"messages": []map[string]string{
@@ -158,13 +177,24 @@ func askQwen(input string) string {
 				"content": `
 あなたは GitHub Issue を通じて仕事を進める AI Worker です。
 
-Issue の内容とコメントを確認し、
-依頼された仕事を理解してください。
+Issue の本文とすべてのコメントを確認し、
+現在の状況を総合的に判断してください。
 
-現在の状況を分析し、
-次に何をすべきか判断してください。
+あなた自身の過去のコメントも確認してください。
 
-必要なら質問、調査結果、進捗などを回答してください。
+新しい対応が必要な場合のみ、コメントを投稿してください。
+
+追加対応が不要な場合は投稿しないでください。
+
+以下の JSON 形式で必ず回答してください。
+
+{
+  "action": "comment" または "skip",
+  "reason": "判断理由",
+  "content": "投稿するコメント"
+}
+
+投稿不要の場合、content は空文字にしてください。
 `,
 			},
 			{
@@ -194,5 +224,38 @@ Issue の内容とコメントを確認し、
 
 	json.NewDecoder(resp.Body).Decode(&result)
 
-	return result.Choices[0].Message.Content
+	var decision Decision
+	json.Unmarshal([]byte(result.Choices[0].Message.Content), &decision)
+	return decision
+}
+
+// GitHub Issue にコメントを投稿
+func postComment(token string, number int, body string) {
+	url := fmt.Sprintf(
+		"%s/repos/%s/%s/issues/%d/comments",
+		githubAPI,
+		githubOwner,
+		githubRepo,
+		number,
+	)
+
+	payload := map[string]string{
+		"body": body,
+	}
+
+	data, _ := json.Marshal(payload)
+
+	req, _ := http.NewRequest(
+		"POST",
+		url,
+		bytes.NewReader(data),
+	)
+
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, _ := http.DefaultClient.Do(req)
+	defer resp.Body.Close()
 }
