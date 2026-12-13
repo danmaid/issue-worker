@@ -3,9 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
 )
 
 const (
@@ -38,13 +43,28 @@ type Comment struct {
 }
 
 type Decision struct {
-	Action  string `json:"action"`
-	Reason  string `json:"reason"`
-	Content string `json:"content"`
+	Action  string        `json:"action"`
+	Reason  string        `json:"reason"`
+	Content string        `json:"content"`
+	PR      *PRDefinition `json:"pr,omitempty"`
+}
+
+type PRDefinition struct {
+	Branch        string `json:"branch"`
+	CommitMessage string `json:"commit_message"`
+	Title         string `json:"title"`
+	Body          string `json:"body"`
+	Patch         string `json:"patch"`
+	Summary       string `json:"summary"`
+	TestCommand   string `json:"test_command"`
 }
 
 func main() {
 	token := os.Getenv("GITHUB_TOKEN")
+	if token == "" {
+		fmt.Println("GITHUB_TOKEN is required")
+		os.Exit(1)
+	}
 
 	// GitHub から Open Issue を取得
 	fmt.Println("Fetching GitHub Issues...")
@@ -80,33 +100,208 @@ func main() {
 		// Qwen に問い合わせ
 		fmt.Println("Calling Qwen...")
 
-		decision := askQwen(context)
-
-		fmt.Println("Reason:", decision.Reason)
-
-		if decision.Action == "skip" {
-			fmt.Println("No action required.")
+		decision, err := askQwen(context)
+		if err != nil {
+			fmt.Println("Failed to parse decision:", err)
 			continue
 		}
 
-		if decision.Action == "comment" {
-			// 結果を表示
-			fmt.Printf(
-				"\n========== Issue #%d ==========\n%s\n",
-				issue.Number,
-				decision.Content,
-			)
+		fmt.Println("Reason:", decision.Reason)
 
-			postComment(token, issue.Number, decision.Content)
+		switch decision.Action {
+		case "skip":
+			fmt.Println("No action required.")
+		case "comment":
+			if decision.Content == "" {
+				fmt.Println("Comment action selected but content is empty. Skipped.")
+				continue
+			}
+
+			fmt.Printf(
+				"\n========== Issue #%d ==========%s\n",
+				issue.Number,
+				"",
+			)
+			fmt.Println(decision.Content)
+
+			if err := postComment(token, issue.Number, decision.Content); err != nil {
+				fmt.Println("Failed to post comment:", err)
+				continue
+			}
 
 			fmt.Println("Comment posted to GitHub.")
 			fmt.Println("================================")
+		case "create_pr":
+			if err := createPRFlow(token, issue, decision); err != nil {
+				fmt.Println("Failed to create PR flow:", err)
+				continue
+			}
+		default:
+			fmt.Printf("Unknown action %q. Skipped.\n", decision.Action)
 		}
 
 		fmt.Println()
 	}
 
 	fmt.Println("Done.")
+}
+
+func createPRFlow(token string, issue Issue, decision Decision) error {
+	if decision.PR == nil {
+		return errors.New("action=create_pr requires pr object")
+	}
+
+	pr := decision.PR
+	if pr.Title == "" || pr.Patch == "" {
+		return errors.New("pr.title and pr.patch are required")
+	}
+
+	branch := pr.Branch
+	if branch == "" {
+		branch = defaultBranchName(issue.Number)
+	}
+
+	if _, err := runGitCommand("checkout", "-b", branch); err != nil {
+		return fmt.Errorf("create branch: %w", err)
+	}
+
+	patchPath := filepath.Join(os.TempDir(), fmt.Sprintf("issue-%d.patch", issue.Number))
+	if err := os.WriteFile(patchPath, []byte(pr.Patch), 0o600); err != nil {
+		return fmt.Errorf("write patch: %w", err)
+	}
+
+	if _, err := runGitCommand("apply", patchPath); err != nil {
+		return fmt.Errorf("apply patch: %w", err)
+	}
+
+	if _, err := runGitCommand("add", "-A"); err != nil {
+		return fmt.Errorf("git add: %w", err)
+	}
+
+	status, err := runGitCommand("status", "--porcelain")
+	if err != nil {
+		return fmt.Errorf("git status: %w", err)
+	}
+	if strings.TrimSpace(status) == "" {
+		return errors.New("patch did not produce any file changes")
+	}
+
+	testCommand := pr.TestCommand
+	if testCommand == "" {
+		testCommand = os.Getenv("TEST_COMMAND")
+	}
+	if testCommand == "" {
+		testCommand = "GO111MODULE=off go test"
+	}
+
+	if _, err := runShell(testCommand); err != nil {
+		_, _ = runGitCommand("reset", "--hard")
+		return fmt.Errorf("test command failed (%s): %w", testCommand, err)
+	}
+
+	commitMessage := pr.CommitMessage
+	if commitMessage == "" {
+		commitMessage = fmt.Sprintf("Issue #%d automated fix", issue.Number)
+	}
+
+	if _, err := runGitCommand("commit", "-m", commitMessage); err != nil {
+		return fmt.Errorf("git commit: %w", err)
+	}
+
+	if _, err := runGitCommand("push", "-u", "origin", branch); err != nil {
+		return fmt.Errorf("git push: %w", err)
+	}
+
+	base := os.Getenv("GITHUB_BASE_BRANCH")
+	if base == "" {
+		base = "main"
+	}
+
+	prURL, err := createPullRequest(token, pr.Title, pr.Body, branch, base)
+	if err != nil {
+		return fmt.Errorf("create pull request: %w", err)
+	}
+
+	summary := pr.Summary
+	if summary == "" {
+		summary = fmt.Sprintf("PR を作成しました: %s", prURL)
+	}
+
+	if err := postComment(token, issue.Number, summary); err != nil {
+		return fmt.Errorf("post summary comment: %w", err)
+	}
+
+	fmt.Println("PR created:", prURL)
+	return nil
+}
+
+func createPullRequest(token, title, body, head, base string) (string, error) {
+	url := fmt.Sprintf("%s/repos/%s/%s/pulls", githubAPI, githubOwner, githubRepo)
+
+	payload := map[string]string{
+		"title": title,
+		"body":  body,
+		"head":  fmt.Sprintf("%s:%s", githubOwner, head),
+		"base":  base,
+	}
+
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequest("POST", url, bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("github api returned %s", resp.Status)
+	}
+
+	var result struct {
+		HTMLURL string `json:"html_url"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return "", err
+	}
+	if result.HTMLURL == "" {
+		return "", errors.New("pull request url is empty")
+	}
+
+	return result.HTMLURL, nil
+}
+
+func defaultBranchName(issueNumber int) string {
+	return fmt.Sprintf("issue-%d-%d", issueNumber, time.Now().Unix())
+}
+
+func runGitCommand(args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	}
+	return string(output), nil
+}
+
+func runShell(command string) (string, error) {
+	cmd := exec.Command("bash", "-lc", command)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("shell command failed: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return string(output), nil
 }
 
 // GitHub Issues を取得
@@ -124,11 +319,18 @@ func getIssues(token string) []Issue {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 
-	resp, _ := http.DefaultClient.Do(req)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Println("Failed to fetch issues:", err)
+		return nil
+	}
 	defer resp.Body.Close()
 
 	var issues []Issue
-	json.NewDecoder(resp.Body).Decode(&issues)
+	if err := json.NewDecoder(resp.Body).Decode(&issues); err != nil {
+		fmt.Println("Failed to decode issues:", err)
+		return nil
+	}
 
 	// Pull Request は除外
 	filtered := []Issue{}
@@ -158,17 +360,24 @@ func getComments(token string, number int) []Comment {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 
-	resp, _ := http.DefaultClient.Do(req)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Println("Failed to fetch comments:", err)
+		return nil
+	}
 	defer resp.Body.Close()
 
 	var comments []Comment
-	json.NewDecoder(resp.Body).Decode(&comments)
+	if err := json.NewDecoder(resp.Body).Decode(&comments); err != nil {
+		fmt.Println("Failed to decode comments:", err)
+		return nil
+	}
 
 	return comments
 }
 
 // Qwen に問い合わせ
-func askQwen(input string) Decision {
+func askQwen(input string) (Decision, error) {
 	payload := map[string]any{
 		"model": llmModel,
 		"messages": []map[string]string{
@@ -182,19 +391,28 @@ Issue の本文とすべてのコメントを確認し、
 
 あなた自身の過去のコメントも確認してください。
 
-新しい対応が必要な場合のみ、コメントを投稿してください。
-
-追加対応が不要な場合は投稿しないでください。
+必要ならコメントだけでなく PR 作成まで実行できる情報を返してください。
 
 以下の JSON 形式で必ず回答してください。
 
 {
-  "action": "comment" または "skip",
+  "action": "comment" | "create_pr" | "skip",
   "reason": "判断理由",
-  "content": "投稿するコメント"
+  "content": "comment のときに投稿するコメント。不要なら空文字",
+  "pr": {
+    "branch": "作成するブランチ名（空なら自動生成）",
+    "commit_message": "コミットメッセージ",
+    "title": "PRタイトル",
+    "body": "PR本文",
+    "patch": "git apply 可能な unified diff",
+    "summary": "PR作成後に issue へ投稿する要約コメント",
+    "test_command": "変更整合性確認のために実行するコマンド（省略可）"
+  }
 }
 
-投稿不要の場合、content は空文字にしてください。
+- action が create_pr の場合は pr.title と pr.patch を必須で埋めてください。
+- 変更整合性確認のため、test_command にはテスト実行コマンドを含めてください（不明なら空で可）。
+- action が skip の場合、content と pr は空にしてください。
 `,
 			},
 			{
@@ -205,13 +423,19 @@ Issue の本文とすべてのコメントを確認し、
 		"stream": false,
 	}
 
-	data, _ := json.Marshal(payload)
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return Decision{}, err
+	}
 
-	resp, _ := http.Post(
+	resp, err := http.Post(
 		llmURL,
 		"application/json",
 		bytes.NewReader(data),
 	)
+	if err != nil {
+		return Decision{}, err
+	}
 	defer resp.Body.Close()
 
 	var result struct {
@@ -222,15 +446,33 @@ Issue の本文とすべてのコメントを確認し、
 		} `json:"choices"`
 	}
 
-	json.NewDecoder(resp.Body).Decode(&result)
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return Decision{}, err
+	}
+	if len(result.Choices) == 0 {
+		return Decision{}, errors.New("llm response has no choices")
+	}
 
 	var decision Decision
-	json.Unmarshal([]byte(result.Choices[0].Message.Content), &decision)
-	return decision
+	content := extractJSONContent(result.Choices[0].Message.Content)
+	if err := json.Unmarshal([]byte(content), &decision); err != nil {
+		return Decision{}, err
+	}
+	return decision, nil
+}
+
+func extractJSONContent(content string) string {
+	trimmed := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmed, "```") {
+		trimmed = strings.TrimPrefix(trimmed, "```json")
+		trimmed = strings.TrimPrefix(trimmed, "```")
+		trimmed = strings.TrimSuffix(trimmed, "```")
+	}
+	return strings.TrimSpace(trimmed)
 }
 
 // GitHub Issue にコメントを投稿
-func postComment(token string, number int, body string) {
+func postComment(token string, number int, body string) error {
 	url := fmt.Sprintf(
 		"%s/repos/%s/%s/issues/%d/comments",
 		githubAPI,
@@ -243,19 +485,34 @@ func postComment(token string, number int, body string) {
 		"body": body,
 	}
 
-	data, _ := json.Marshal(payload)
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
 
-	req, _ := http.NewRequest(
+	req, err := http.NewRequest(
 		"POST",
 		url,
 		bytes.NewReader(data),
 	)
+	if err != nil {
+		return err
+	}
 
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, _ := http.DefaultClient.Do(req)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("github api returned %s", resp.Status)
+	}
+
+	return nil
 }
